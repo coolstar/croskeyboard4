@@ -112,83 +112,7 @@ Return Value:
     return status;
 }
 
-const UINT8 fnKeys_set1[] = {
-    0x3B, 0x3C, 0x3D, 0x3E, 0x3F, 0x40, 0x41, 0x42, 0x43, 0x44, 0x57, 0x58,
-
-    //F13 - F16
-    0x64, 0x65, 0x66, 0x67
-};
-
-#define KEY_TYPES (KEY_E0 | KEY_E1 | KEY_RIM_VKEY | KEY_FROM_KEYBOARD_OVERRIDER)
-
-#define K_LCTRL     0x1D
-#define K_LALT      0x38
-#define K_LSHFT     0x2A
-#define K_ASSISTANT 0x58
-#define WILCO_ASSISTANT 0x54
-#define K_LWIN      0x5B
-
-#define K_RCTRL     0x1D
-#define K_RALT      0x38
-#define K_RSHFT     0x36
-
-#define K_BACKSP    0xE
-#define K_DELETE    0x53
-#define K_LOCK      0x5D
-
-#define K_UP        0x48
-#define K_DOWN      0x50
-#define K_LEFT      0x4B
-#define K_RIGHT     0x4D
-
-#define K_PGUP      0x49
-#define K_HOME      0x47
-#define K_END       0x4F
-#define K_PGDN      0x51
-
-//ALL VIVALDI USES KEY_E0
-
-//values from https://github.com/coreboot/chrome-ec/blob/1b359bdd91da15ea25aaffd0d940ff63b9d72bc5/include/keyboard_8042_sharedlib.h#L116
-#define VIVALDI_BACK                0x6A
-#define VIVALDI_FWD                 0x69
-#define VIVALDI_REFRESH             0x67
-#define VIVALDI_FULLSCREEN          0x11
-#define VIVALDI_OVERVIEW            0x12
-#define VIVALDI_SNAPSHOT            0x13
-#define VIVALDI_BRIGHTNESSDN        0x14
-#define VIVALDI_BRIGHTNESSUP        0x15
-#define VIVALDI_PRIVACY_TOGGLE      0x16
-#define VIVALDI_KBD_BKLIGHT_DOWN    0x17
-#define VIVALDI_KBD_BKLIGHT_UP      0x18
-#define VIVALDI_KBD_BKLIGHT_TOGGLE  0x1e
-#define VIVALDI_PLAYPAUSE           0x1A
-#define VIVALDI_MUTE                0x20
-#define VIVALDI_VOLDN               0x2e
-#define VIVALDI_VOLUP               0x30
-#define VIVALDI_NEXT_TRACK          0x19
-#define VIVALDI_PREV_TRACK          0x10
-#define VIVALDI_MICMUTE             0x1b
-
-//Wilco uses slightly different keys. Just here for reference as it has a dedicated Fn key
-#define WILCO_FULLSCREEN 0x55
-#define WILCO_OVERVIEW 0x56
-#define WILCO_BRIGHTNESSDN 0x15
-#define WILCO_BRIGHTNESSUP 0x11
-#define WILCO_PROJECT 0xb
-
-#define REMAP_CFG_MAGIC 'CrKB'
-
-const UINT8 legacyVivaldi[] = {
-    VIVALDI_BACK, VIVALDI_FWD, VIVALDI_REFRESH, VIVALDI_FULLSCREEN, VIVALDI_OVERVIEW, VIVALDI_BRIGHTNESSDN, VIVALDI_BRIGHTNESSUP, VIVALDI_MUTE, VIVALDI_VOLDN, VIVALDI_VOLUP
-};
-
-const UINT8 legacyVivaldiPixelbook[] = {
-    VIVALDI_BACK, VIVALDI_REFRESH, VIVALDI_FULLSCREEN, VIVALDI_OVERVIEW, VIVALDI_BRIGHTNESSDN, VIVALDI_BRIGHTNESSUP, VIVALDI_PLAYPAUSE, VIVALDI_MUTE, VIVALDI_VOLDN, VIVALDI_VOLUP
-};
-
 int CSVivaldiArg2;
-
-void garbageCollect(PDEVICE_EXTENSION devExt);
 
 VOID CSVivaldiRegisterEndpoint(PDEVICE_EXTENSION  pDevice) {
     CSVivaldiSettingsArg newArg;
@@ -217,14 +141,15 @@ VOID CsVivaldiCallbackFunction(
     if (localArg.settingsRequest == CSVivaldiRequestEndpointRegister) {
         CSVivaldiRegisterEndpoint(pDevice);
     } else if (localArg.settingsRequest == CSVivaldiRequestLoadSettings) {
-        pDevice->functionRowCount = localArg.args.settings.functionRowCount;
-        RtlZeroMemory(&pDevice->functionRowKeys, sizeof(pDevice->functionRowKeys));
-        for (int i = 0; i < pDevice->functionRowCount; i++) {
-            pDevice->functionRowKeys[i] = localArg.args.settings.functionRowKeys[i];
+        KIRQL oldIrql;
+        KeAcquireSpinLock(&pDevice->SettingsLock, &oldIrql);
+        if (!pDevice->functionRowFromAcpi) {
+            KbEngineSetFunctionRow(&pDevice->engine, localArg.args.settings.functionRowKeys, localArg.args.settings.functionRowCount);
         }
+        KeReleaseSpinLock(&pDevice->SettingsLock, oldIrql);
     }
     else if (localArg.settingsRequest == CSVivaldiRequestUpdateTabletMode) {
-        pDevice->tabletMode = (localArg.args.tabletmode.tabletmode != 0);
+        pDevice->engine.tabletMode = (localArg.args.tabletmode.tabletmode != 0);
     }
 }
 
@@ -279,116 +204,130 @@ exit:
 #include <stddef.h>
 #include "firmware.h"
 
-void LoadSettings(PDEVICE_EXTENSION filterExt) {
-    if (filterExt->remapCfgs) {
-        ExFreePoolWithTag(filterExt->remapCfgs, KBFILTER_POOL_TAG);
-        filterExt->remapCfgs = NULL;
-    }
+//Reads the settings file for this layout. *Settings is NULL if there isn't one, and
+//that's only an error if the file exists but can't be used
+static NTSTATUS ReadRemapCfgs(KB_LAYOUT layout, PRemapCfgs* Settings) {
+    PRemapCfgs remapCfgs = NULL;
+
+    *Settings = NULL;
 
     const struct firmware* fw;
-    if (!NT_SUCCESS(request_firmware(&fw, L"\\SystemRoot\\system32\\DRIVERS\\croskbsettings.bin"))) {
-        DbgPrint("Error: failed to find croskbsettings.bin!");
-        return;
+    NTSTATUS status = request_firmware(&fw, KbSettingsPath(layout));
+    if (status == STATUS_OBJECT_NAME_NOT_FOUND) {
+        DbgPrint("croskeyboard: no settings file for layout %d\n", layout);
+        return STATUS_SUCCESS;
+    }
+    if (!NT_SUCCESS(status)) {
+        DbgPrint("Error: failed to read the settings file for layout %d: 0x%x\n", layout, status);
+        return status;
     }
 
+    status = STATUS_FILE_INVALID;
+
     if (fw->size < offsetof(RemapCfgs, cfg)) {
-        DbgPrint("Error: croskbsettings.bin is too small!");
+        DbgPrint("Error: settings file is too small!\n");
         goto out;
     }
     else {
         PRemapCfgs initialCfgs = fw->data;
         if (initialCfgs->magic != REMAP_CFG_MAGIC) {
-            DbgPrint("Error: croskbsettings.bin has invalid file magic!\n");
+            DbgPrint("Error: settings file has invalid file magic!\n");
             goto out;
         }
         else if (fw->size < (offsetof(RemapCfgs, cfg) + sizeof(RemapCfg) * initialCfgs->remappings)) {
-            DbgPrint("Error: croskbsettings.bin is too small for %d remappings!\n", initialCfgs->remappings);
+            DbgPrint("Error: settings file is too small for %d remappings!\n", initialCfgs->remappings);
             goto out;
         }
         else {
             size_t cfgSize = offsetof(RemapCfgs, cfg) + sizeof(RemapCfg) * initialCfgs->remappings;
-            PRemapCfgs remapCfgs = (PRemapCfgs)ExAllocatePoolZero(NonPagedPool, cfgSize, KBFILTER_POOL_TAG);
+            remapCfgs = (PRemapCfgs)ExAllocatePoolZero(NonPagedPool, cfgSize, KBFILTER_POOL_TAG);
             if (!remapCfgs) {
-                DbgPrint("Error: Failed to allocate memory for croskbsettings.bin!\n");
+                DbgPrint("Error: Failed to allocate memory for settings file!\n");
+                status = STATUS_NO_MEMORY;
                 goto out;
             }
 
             RtlCopyMemory(remapCfgs, fw->data, cfgSize);
-            filterExt->remapCfgs = remapCfgs;
+            *Settings = remapCfgs;
+            status = STATUS_SUCCESS;
         }
     }
 
 out:
     free_firmware(fw);
-
-    if (!filterExt->remapCfgs) {
-        return;
-    }
-
-    PRemapCfgs remapCfgs = filterExt->remapCfgs;
-    if (remapCfgs->HasAssistantKey == RemapCfgOverrideEnable) {
-        filterExt->hasAssistantKey = TRUE;
-    } else if (remapCfgs->HasAssistantKey == RemapCfgOverrideDisable) {
-        filterExt->hasAssistantKey = FALSE;
-    }
-
-    if (remapCfgs->IsNonChromeEC == RemapCfgOverrideEnable) {
-        filterExt->isNonChromeEC = TRUE;
-    }
-    else if (remapCfgs->IsNonChromeEC == RemapCfgOverrideDisable) {
-        filterExt->isNonChromeEC = FALSE;
-    }
-}
-
-NTSTATUS AutoDetectSettings(PDEVICE_EXTENSION filterExt) {
-    NTSTATUS status = STATUS_SUCCESS;
-
-    WCHAR SmbiosName[MAX_DEVICE_REG_VAL_LENGTH] = { 0 };
-    status = GetSmbiosName(SmbiosName);
-    if (!NT_SUCCESS(status)) {
-        DebugPrint(("GetSmbiosName failed 0x%x\n", status));
-        return status;
-    }
-
-    filterExt->hasAssistantKey = FALSE;
-    filterExt->isNonChromeEC = FALSE;
-    if (wcscmp(SmbiosName, L"Eve") == 0 || (wcscmp(SmbiosName, L"Atlas") == 0)) {
-        RtlCopyMemory(&filterExt->legacyVivaldi, &legacyVivaldiPixelbook, sizeof(filterExt->legacyVivaldi));
-        filterExt->hasAssistantKey = TRUE;
-    }
-    else if (wcscmp(SmbiosName, L"Arcada") == 0 || (wcscmp(SmbiosName, L"Sarien") == 0) || (wcscmp(SmbiosName, L"Drallion") == 0)) {
-        filterExt->hasAssistantKey = TRUE;
-        filterExt->isNonChromeEC = TRUE;
-    }
-
     return status;
 }
 
-NTSTATUS
-OnSelfManagedIoInit(
-    _In_
-    WDFDEVICE FxDevice
-) {
-    PDEVICE_EXTENSION       filterExt;
-    filterExt = FilterGetData(FxDevice);
+static BOOLEAN ApplyOverride(RemapCfgOverride override, BOOLEAN detected) {
+    if (override == RemapCfgOverrideAutoDetect) {
+        return detected;
+    }
+    return override == RemapCfgOverrideEnable;
+}
 
-    NTSTATUS status = STATUS_SUCCESS;
+//Identifies the boards that need special handling and selects the default top row
+static void DetectBoard(PDEVICE_EXTENSION filterExt) {
+    KIRQL oldIrql;
 
-    status = AutoDetectSettings(filterExt);
-    if (!NT_SUCCESS(status)) {
-        return status;
+    WCHAR SmbiosName[MAX_DEVICE_REG_VAL_LENGTH] = { 0 };
+    NTSTATUS status = GetSmbiosName(SmbiosName);
+    if (NT_SUCCESS(status)) {
+        filterExt->isPixelbook = wcscmp(SmbiosName, L"Eve") == 0 || wcscmp(SmbiosName, L"Atlas") == 0;
+        filterExt->isWilco = wcscmp(SmbiosName, L"Arcada") == 0 || wcscmp(SmbiosName, L"Sarien") == 0 || wcscmp(SmbiosName, L"Drallion") == 0;
+    }
+    else {
+        DbgPrint("croskeyboard: board detection failed 0x%x, using defaults\n", status);
     }
 
-    for (int i = 0; i < sizeof(filterExt->legacyVivaldi); i++) {
-        filterExt->functionRowKeys[i].MakeCode = filterExt->legacyVivaldi[i];
-        filterExt->functionRowKeys[i].Flags |= KEY_E0;
+    KeAcquireSpinLock(&filterExt->SettingsLock, &oldIrql);
+    if (filterExt->isPixelbook) {
+        KbEngineUsePixelbookRow(&filterExt->engine);
+    }
+    KbEngineResetFunctionRow(&filterExt->engine);
+    KeReleaseSpinLock(&filterExt->SettingsLock, oldIrql);
+}
+
+/*++
+
+Routine Description:
+
+    Reads the settings file for the detected layout. Keys can arrive while this
+    runs, so nothing in the engine changes until everything is known.
+    If the file can't be used, the current settings stay.
+    Call at PASSIVE_LEVEL, after DetectBoard and DetectKeyboardLayout.
+
+--*/
+void LoadSettings(PDEVICE_EXTENSION filterExt) {
+    BOOLEAN hasAssistantKey = filterExt->isPixelbook || filterExt->isWilco;
+    BOOLEAN isNonChromeEC = filterExt->isWilco;
+    PRemapCfgs remapCfgs, oldCfgs;
+    KIRQL oldIrql;
+
+    if (!NT_SUCCESS(ReadRemapCfgs(filterExt->engine.layout, &remapCfgs)) && filterExt->engine.remapCfgs) {
+        return;
+    }
+    if (remapCfgs) {
+        hasAssistantKey = ApplyOverride(remapCfgs->HasAssistantKey, hasAssistantKey);
+        isNonChromeEC = ApplyOverride(remapCfgs->IsNonChromeEC, isNonChromeEC);
     }
 
-    // CS Keyboard Callback
+    KeAcquireSpinLock(&filterExt->SettingsLock, &oldIrql);
+    filterExt->engine.hasAssistantKey = hasAssistantKey;
+    filterExt->engine.isNonChromeEC = isNonChromeEC;
+    oldCfgs = filterExt->engine.remapCfgs;
+    filterExt->engine.remapCfgs = remapCfgs;
+    KeReleaseSpinLock(&filterExt->SettingsLock, oldIrql);
 
+    //KbFilter_ServiceCallback can't be using them any more
+    if (oldCfgs) {
+        ExFreePoolWithTag(oldCfgs, KBFILTER_POOL_TAG);
+    }
+}
+
+static void RegisterSettingsCallback(PDEVICE_EXTENSION filterExt) {
+    NTSTATUS status;
     UNICODE_STRING CSKeyboardSettingsCallbackAPI;
     RtlInitUnicodeString(&CSKeyboardSettingsCallbackAPI, L"\\CallBack\\CsKeyboardSettingsCallbackAPI");
-
 
     OBJECT_ATTRIBUTES attributes;
     InitializeObjectAttributes(&attributes,
@@ -399,8 +338,9 @@ OnSelfManagedIoInit(
     );
     status = ExCreateCallback(&filterExt->CSSettingsCallback, &attributes, TRUE, TRUE);
     if (!NT_SUCCESS(status)) {
-
-        return status;
+        DbgPrint("croskeyboard: ExCreateCallback failed 0x%x, using the default top row\n", status);
+        filterExt->CSSettingsCallback = NULL;
+        return;
     }
 
     filterExt->CSSettingsCallbackObj = ExRegisterCallback(filterExt->CSSettingsCallback,
@@ -408,13 +348,50 @@ OnSelfManagedIoInit(
         filterExt
     );
     if (!filterExt->CSSettingsCallbackObj) {
-        return STATUS_NO_CALLBACK_ACTIVE;
+        DbgPrint("croskeyboard: ExRegisterCallback failed, using the default top row\n");
+        ObDereferenceObject(filterExt->CSSettingsCallback);
+        filterExt->CSSettingsCallback = NULL;
+        return;
     }
-    CSVivaldiRegisterEndpoint(filterExt);
 
+    CSVivaldiRegisterEndpoint(filterExt);
+}
+
+NTSTATUS
+OnPrepareHardware(
+    _In_  WDFDEVICE     FxDevice,
+    _In_  WDFCMRESLIST  FxResourcesRaw,
+    _In_  WDFCMRESLIST  FxResourcesTranslated
+)
+/*++
+
+Routine Description:
+
+    Sets up everything OnReleaseHardware tears down. This also runs again after
+    a resource rebalance, which EvtDeviceSelfManagedIoInit does not.
+
+    Everything here is optional for basic typing, so failures are logged and
+    never returned: an error would stop the whole keyboard stack from starting.
+
+--*/
+{
+    PDEVICE_EXTENSION       filterExt;
+
+    UNREFERENCED_PARAMETER(FxResourcesRaw);
+    UNREFERENCED_PARAMETER(FxResourcesTranslated);
+
+    filterExt = FilterGetData(FxDevice);
+
+    DetectBoard(filterExt);
+    DetectKeyboardLayout(filterExt);
+
+    //After detection, as the layout decides which file is used
     LoadSettings(filterExt);
 
-    return status;
+    //After detection, as the top row from crosecvivaldi is only used if ACPI didn't have one here
+    RegisterSettingsCallback(filterExt);
+
+    return STATUS_SUCCESS;
 }
 
 NTSTATUS
@@ -428,11 +405,6 @@ OnReleaseHardware(
 
     filterExt = FilterGetData(FxDevice);
 
-    if (filterExt->remapCfgs) {
-        ExFreePoolWithTag(filterExt->remapCfgs, KBFILTER_POOL_TAG);
-        filterExt->remapCfgs = NULL;
-    }
-
     if (filterExt->CSSettingsCallbackObj) {
         ExUnregisterCallback(filterExt->CSSettingsCallbackObj);
         filterExt->CSSettingsCallbackObj = NULL;
@@ -442,6 +414,92 @@ OnReleaseHardware(
         ObfDereferenceObject(filterExt->CSSettingsCallback);
         filterExt->CSSettingsCallback = NULL;
     }
+
+    KIRQL oldIrql;
+    KeAcquireSpinLock(&filterExt->SettingsLock, &oldIrql);
+    PRemapCfgs oldCfgs = filterExt->engine.remapCfgs;
+    filterExt->engine.remapCfgs = NULL;
+    KeReleaseSpinLock(&filterExt->SettingsLock, oldIrql);
+
+    if (oldCfgs) {
+        ExFreePoolWithTag(oldCfgs, KBFILTER_POOL_TAG);
+    }
+    return STATUS_SUCCESS;
+}
+
+static void SendToClass(PDEVICE_EXTENSION devExt, PKEYBOARD_INPUT_DATA keys, int count) {
+    ULONG dataConsumed = 0;
+
+    if (count > 0) {
+        (*(PSERVICE_CALLBACK_ROUTINE)(ULONG_PTR)devExt->UpperConnectData.ClassService)(
+            devExt->UpperConnectData.ClassDeviceObject,
+            keys,
+            keys + count,
+            &dataConsumed);
+    }
+}
+
+NTSTATUS
+OnD0Entry(
+    _In_  WDFDEVICE               FxDevice,
+    _In_  WDF_POWER_DEVICE_STATE  FxPreviousState
+)
+{
+    PDEVICE_EXTENSION filterExt = FilterGetData(FxDevice);
+    KIRQL oldIrql;
+
+    UNREFERENCED_PARAMETER(FxPreviousState);
+
+    KeAcquireSpinLock(&filterExt->SettingsLock, &oldIrql);
+    filterExt->poweredDown = FALSE;
+    KeReleaseSpinLock(&filterExt->SettingsLock, oldIrql);
+
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS
+OnD0Exit(
+    _In_  WDFDEVICE               FxDevice,
+    _In_  WDF_POWER_DEVICE_STATE  FxTargetState
+)
+/*++
+
+Routine Description:
+
+    A key let go while the keyboard is off may never be reported, and a stuck
+    Fn or Ctrl changes what the other keys do. So release everything now.
+
+    i8042prt below powers down after this, so it can still send keys. Those are
+    ignored until OnD0Entry.
+
+--*/
+{
+    PDEVICE_EXTENSION filterExt = FilterGetData(FxDevice);
+    KB_OUTPUT output;
+    KIRQL oldIrql;
+
+    KeAcquireSpinLock(&filterExt->SettingsLock, &oldIrql);
+    filterExt->poweredDown = TRUE;
+    KeReleaseSpinLock(&filterExt->SettingsLock, oldIrql);
+
+    //i8042prt sends keys from a DPC. One that's already past the check above must
+    //finish first, or its press could reach Windows after the release
+    KeFlushQueuedDpcs();
+
+    KeAcquireSpinLock(&filterExt->SettingsLock, &oldIrql);
+    KbEngineReleaseAll(&filterExt->engine, &output);
+    KeReleaseSpinLock(&filterExt->SettingsLock, oldIrql);
+
+    //Not when the device is being removed, as the class driver may be gone
+    if (filterExt->UpperConnectData.ClassService &&
+        (FxTargetState == WdfPowerDeviceD1 || FxTargetState == WdfPowerDeviceD2 ||
+         FxTargetState == WdfPowerDeviceD3 || FxTargetState == WdfPowerDevicePrepareForHibernation)) {
+        //The class driver expects to be called from a DPC
+        KeRaiseIrql(DISPATCH_LEVEL, &oldIrql);
+        SendToClass(filterExt, output.report, output.reportCount);
+        KeLowerIrql(oldIrql);
+    }
+
     return STATUS_SUCCESS;
 }
 
@@ -501,8 +559,10 @@ Return Value:
         WDF_PNPPOWER_EVENT_CALLBACKS pnpCallbacks;
         WDF_PNPPOWER_EVENT_CALLBACKS_INIT(&pnpCallbacks);
 
+        pnpCallbacks.EvtDevicePrepareHardware = OnPrepareHardware;
         pnpCallbacks.EvtDeviceReleaseHardware = OnReleaseHardware;
-        pnpCallbacks.EvtDeviceSelfManagedIoInit = OnSelfManagedIoInit;
+        pnpCallbacks.EvtDeviceD0Entry = OnD0Entry;
+        pnpCallbacks.EvtDeviceD0Exit = OnD0Exit;
 
         WdfDeviceInitSetPnpPowerEventCallbacks(DeviceInit, &pnpCallbacks);
     }
@@ -521,6 +581,10 @@ Return Value:
     }
 
     filterExt = FilterGetData(hDevice);
+
+    filterExt->WdfDevice = hDevice;
+    KbEngineInit(&filterExt->engine);
+    KeInitializeSpinLock(&filterExt->SettingsLock);
 
     //
     // Configure the default queue to be Parallel. Do not use sequential queue
@@ -573,26 +637,6 @@ Return Value:
     }
 
     filterExt->rawPdoQueue = hQueue;
-
-    filterExt->numKeysPressed = 0;
-    RtlZeroMemory(&filterExt->currentKeys, sizeof(filterExt->currentKeys));
-    RtlZeroMemory(&filterExt->lastKeyPressed, sizeof(filterExt->lastKeyPressed));
-
-    RtlZeroMemory(&filterExt->remappedKeys, sizeof(filterExt->remappedKeys));
-    filterExt->numRemaps = 0;
-
-    filterExt->functionRowCount = 0;
-    RtlZeroMemory(&filterExt->functionRowKeys, sizeof(filterExt->functionRowKeys));
-
-    RtlCopyMemory(&filterExt->legacyTopRowKeys, &fnKeys_set1, sizeof(filterExt->legacyTopRowKeys));
-    RtlCopyMemory(&filterExt->legacyVivaldi, &legacyVivaldi, sizeof(filterExt->legacyVivaldi));
-    filterExt->hasAssistantKey = FALSE;
-
-    filterExt->functionRowCount = sizeof(filterExt->legacyVivaldi);
-    for (int i = 0; i < sizeof(filterExt->legacyVivaldi); i++) {
-        filterExt->functionRowKeys[i].MakeCode = filterExt->legacyVivaldi[i];
-        filterExt->functionRowKeys[i].Flags |= KEY_E0;
-    }
 
     // Create a HID pdo
     status = KbFiltr_CreateHIDPdo(hDevice, ++InstanceNo);
@@ -1127,319 +1171,27 @@ Return Value:
         }
     }
 
+    //
+    // The Chrome EC reports each power button press twice: as the ACPI fixed
+    // power button and as the PS/2 Power key. i8042prt turns the key into a
+    // second system power button event, which wakes the system straight after
+    // the first one put it to sleep. Drop the key (make and break) here, as
+    // i8042prt acts on it before the class service callback sees it.
+    //
+    // i8042prt has already consumed the E0 prefix, so undo what it recorded or
+    // the next scancode would be treated as an extended key.
+    //
+    if (!devExt->engine.isNonChromeEC &&
+        *ScanState == GotE0 &&
+        (*DataByte & 0x7F) == K_POWER) {
+        *ScanState = Normal;
+        CurrentInput->Flags &= ~(KEY_E0 | KEY_E1 | KEY_BREAK);
+        *ContinueProcessing = FALSE;
+        return TRUE;
+    }
+
     *ContinueProcessing = TRUE;
     return retVal;
-}
-
-void updateKey(PDEVICE_EXTENSION devExt, KeyStruct data) {
-    for (int i = 0; i < MAX_CURRENT_KEYS; i++) {
-        if (devExt->currentKeys[i].InternalFlags & INTFLAG_REMOVED) {
-            RtlZeroMemory(&devExt->currentKeys[i], sizeof(devExt->currentKeys[0])); //Remove any keys marked to be removed
-        }
-    }
-
-    KeyStruct origData = data;
-    //Apply any remaps if they were done
-    for (int i = 0; i < MAX_CURRENT_KEYS; i++) {
-        if (devExt->remappedKeys[i].origKey.MakeCode == data.MakeCode &&
-            devExt->remappedKeys[i].origKey.Flags == (data.Flags & KEY_TYPES)) {
-            data.MakeCode = devExt->remappedKeys[i].remappedKey.MakeCode;
-            data.Flags = devExt->remappedKeys[i].remappedKey.Flags | (data.Flags & ~KEY_TYPES);
-            break;
-        }
-    }
-
-    garbageCollect(devExt);
-
-    data.Flags = data.Flags & (KEY_TYPES | KEY_BREAK);
-    if (data.Flags & KEY_BREAK) { //remove
-        data.Flags = data.Flags & KEY_TYPES;
-        origData.Flags = origData.Flags & KEY_TYPES;
-        if (devExt->lastKeyPressed.MakeCode == data.MakeCode &&
-            devExt->lastKeyPressed.Flags == data.Flags) {
-            RtlZeroMemory(&devExt->lastKeyPressed, sizeof(devExt->lastKeyPressed));
-        }
-
-        for (int i = 0; i < MAX_CURRENT_KEYS; i++) {
-            if (devExt->currentKeys[i].MakeCode == data.MakeCode &&
-                devExt->currentKeys[i].Flags == data.Flags) {
-                for (int j = 0; j < MAX_CURRENT_KEYS; j++) { //Remove any remaps if the original key is to be removed
-                    if (devExt->remappedKeys[j].origKey.MakeCode == origData.MakeCode &&
-                        devExt->remappedKeys[j].origKey.Flags == origData.Flags) {
-                        RtlZeroMemory(&devExt->remappedKeys[j], sizeof(devExt->remappedKeys[0]));
-                    }
-                }
-
-                devExt->currentKeys[i].InternalFlags |= INTFLAG_REMOVED;
-            }
-        }
-    }
-    else if (!devExt->tabletMode) {
-        for (int i = 0; i < MAX_CURRENT_KEYS; i++) {
-            if (devExt->currentKeys[i].Flags == 0x00 && devExt->currentKeys[i].MakeCode == 0x00) {
-                devExt->currentKeys[i] = data;
-                devExt->currentKeys[i].InternalFlags |= INTFLAG_NEW;
-                devExt->numKeysPressed++;
-                devExt->lastKeyPressed = data;
-                break;
-            }
-            else if (devExt->currentKeys[i].Flags == data.Flags && devExt->currentKeys[i].MakeCode == data.MakeCode) {
-                break;
-            }
-        }
-    }
-}
-
-BOOLEAN addRemap(PDEVICE_EXTENSION devExt, RemappedKeyStruct remap) {
-    for (int i = 0; i < MAX_CURRENT_KEYS; i++) {
-        if (devExt->remappedKeys[i].origKey.MakeCode == remap.origKey.MakeCode &&
-            devExt->remappedKeys[i].origKey.Flags == remap.remappedKey.Flags) {
-            if (memcmp(&devExt->remappedKeys[i], &remap, sizeof(remap)) == 0) {
-                return TRUE; //already exists
-            }
-            else {
-                return FALSE; //existing remap exists but not the same
-            }
-        }
-    }
-
-    garbageCollect(devExt);
-
-    const RemappedKeyStruct emptyStruct = { 0 };
-    for (int i = 0; i < MAX_CURRENT_KEYS; i++) {
-        if (memcmp(&devExt->remappedKeys[i], &emptyStruct, sizeof(emptyStruct)) == 0) {
-            devExt->remappedKeys[i] = remap;
-
-
-            //Now apply remap
-            for (int j = 0; j < MAX_CURRENT_KEYS; j++) {
-                if (devExt->currentKeys[j].MakeCode == remap.origKey.MakeCode &&
-                    devExt->currentKeys[j].Flags == remap.origKey.Flags) {
-                    devExt->currentKeys[j].MakeCode = remap.remappedKey.MakeCode;
-                    devExt->currentKeys[j].Flags = remap.remappedKey.Flags;
-                    break;
-                }
-            }
-
-            return TRUE;
-        }
-    }
-    return FALSE; //no slot found
-}
-
-void garbageCollect(PDEVICE_EXTENSION devExt) {
-    //Clear out any empty remap slots
-    for (int i = 0; i < MAX_CURRENT_KEYS; i++) {
-        RemappedKeyStruct keyRemaps[MAX_CURRENT_KEYS] = { 0 };
-        const RemappedKeyStruct emptyStruct = { 0 };
-        int j = 0;
-        for (int k = 0; k < MAX_CURRENT_KEYS; k++) {
-            if (memcmp(&devExt->remappedKeys[k], &emptyStruct, sizeof(emptyStruct)) != 0) {
-                keyRemaps[j] = devExt->remappedKeys[k];
-                j++;
-            }
-        }
-        devExt->numRemaps = j;
-        RtlCopyMemory(&devExt->remappedKeys, keyRemaps, sizeof(keyRemaps));
-    }
-
-    //Clear out any empty key slots
-    for (int i = 0; i < MAX_CURRENT_KEYS; i++) {
-        KeyStruct keyCodes[MAX_CURRENT_KEYS] = { 0 };
-        int j = 0;
-        for (int k = 0; k < MAX_CURRENT_KEYS; k++) {
-            if (devExt->currentKeys[k].Flags != 0 ||
-                devExt->currentKeys[k].MakeCode != 0) {
-                keyCodes[j] = devExt->currentKeys[k];
-                j++;
-            }
-        }
-        devExt->numKeysPressed = j;
-        RtlCopyMemory(&devExt->currentKeys, keyCodes, sizeof(keyCodes));
-    }
-}
-
-UINT8 MapHIDKeys(KEYBOARD_INPUT_DATA report[MAX_CURRENT_KEYS], int* reportSize) {
-    UINT8 flag = 0;
-    for (int i = 0; i < *reportSize; i++) {
-        if ((report[i].Flags & KEY_TYPES) == KEY_E0) {
-            switch (report->MakeCode) {
-            case VIVALDI_BRIGHTNESSDN:
-                if (!(report[i].Flags & KEY_BREAK))
-                    flag |= CROSKBHID_BRIGHTNESS_DN;
-                break;
-            case VIVALDI_BRIGHTNESSUP:
-                if (!(report[i].Flags & KEY_BREAK))
-                    flag |= CROSKBHID_BRIGHTNESS_UP;
-                break;
-            case VIVALDI_KBD_BKLIGHT_DOWN:
-                if (!(report[i].Flags & KEY_BREAK))
-                    flag |= CROSKBHID_KBLT_DN;
-                break;
-            case VIVALDI_KBD_BKLIGHT_UP:
-                if (!(report[i].Flags & KEY_BREAK))
-                    flag |= CROSKBHID_KBLT_UP;
-                break;
-            case VIVALDI_KBD_BKLIGHT_TOGGLE:
-                if (!(report[i].Flags & KEY_BREAK))
-                    flag |= CROSKBHID_KBLT_TOGGLE;
-                break;
-            default:
-                continue;
-            }
-            report[i].MakeCode = 0;
-            report[i].Flags = 0;
-        }
-    }
-
-    //GC the new Report
-    KEYBOARD_INPUT_DATA newReport[MAX_CURRENT_KEYS];
-    int newSize = 0;
-    for (int i = 0; i < *reportSize; i++) {
-        if (report[i].Flags != 0 || report[i].MakeCode != 0) {
-            newReport[newSize] = report[i];
-            newSize++;
-        }
-    }
-
-    RtlCopyMemory(report, newReport, sizeof(newReport[0]) * newSize);
-    *reportSize = newSize;
-
-    return flag;
-}
-
-BOOLEAN checkKey(KEYBOARD_INPUT_DATA key, KeyStruct report[MAX_CURRENT_KEYS]) {
-    for (int i = 0; i < MAX_CURRENT_KEYS; i++) {
-        if (report[i].MakeCode == key.MakeCode &&
-            report[i].Flags == (key.Flags & KEY_TYPES)) {
-            return TRUE;
-        }
-    }
-    return FALSE;
-}
-
-BOOLEAN addKey(KEYBOARD_INPUT_DATA key, KEYBOARD_INPUT_DATA data[MAX_CURRENT_KEYS]) {
-    for (int i = 0; i < MAX_CURRENT_KEYS; i++) {
-        if (data[i].MakeCode == key.MakeCode &&
-            data[i].Flags == (key.Flags & KEY_TYPES)) {
-            return data[i].Flags == key.Flags; //If both contain the same bit value of BREAK, we're ok. Otherwise we're not
-        }
-        else if (data[i].MakeCode == 0 && data[i].Flags == 0) {
-            data[i] = key;
-            return TRUE;
-        }
-    }
-    return FALSE;
-}
-
-int CompareKeys(const void* raw1, const void* raw2) {
-    PKEYBOARD_INPUT_DATA data1 = (PKEYBOARD_INPUT_DATA)raw1;
-    PKEYBOARD_INPUT_DATA data2 = (PKEYBOARD_INPUT_DATA)raw2;
-    return ((data1->MakeCode - data2->MakeCode) << 4) +
-        ((data2->Flags & (KEY_E0 | KEY_E1) - (data1->Flags & (KEY_E0 | KEY_E1))));
-}
-
-static BOOLEAN validateBool(RemapCfgKeyState keyState, BOOLEAN containerBOOL) {
-    if (keyState == RemapCfgKeyStateNoDetect) {
-        return TRUE;
-    }
-
-    if ((keyState == RemapCfgKeyStateEnforce && containerBOOL) ||
-        (keyState == RemapCfgKeyStateEnforceNot && !containerBOOL)) {
-        return TRUE;
-    }
-
-    return FALSE;
-}
-
-static  INT32 IdxOfFnKey(PDEVICE_EXTENSION devExt, RemapCfgKey originalKey) {
-    if (originalKey.Flags != KEY_E0) {
-        return -1;
-    }
-
-    for (int i = 0; i < devExt->functionRowCount; i++) {
-        if (devExt->functionRowKeys[i].MakeCode == originalKey.MakeCode) {
-            return i;
-        }
-    }
-
-    return -1;
-}
-
-//Use configuration loaded from settings
-void RemapLoaded(PDEVICE_EXTENSION devExt, KEYBOARD_INPUT_DATA data[MAX_CURRENT_KEYS], KEYBOARD_INPUT_DATA dataBefore[MAX_CURRENT_KEYS], KEYBOARD_INPUT_DATA dataAfter[MAX_CURRENT_KEYS]) {
-    if (!devExt->remapCfgs || devExt->remapCfgs->magic != REMAP_CFG_MAGIC)
-        return;
-
-    for (int i = 0; i < devExt->numKeysPressed; i++) {
-        for (UINT32 j = 0; j < devExt->remapCfgs->remappings; j++) {
-            RemapCfg cfg = devExt->remapCfgs->cfg[j];
-
-            if (!validateBool(cfg.LeftCtrl, devExt->LeftCtrlPressed))
-                continue;
-            if (!validateBool(cfg.LeftAlt, devExt->LeftAltPressed))
-                continue;
-            if (!validateBool(cfg.LeftShift, devExt->LeftShiftPressed))
-                continue;
-            if (!validateBool(cfg.Assistant, devExt->AssistantPressed))
-                continue;
-            if (!validateBool(cfg.Search, devExt->SearchPressed))
-                continue;
-            if (!validateBool(cfg.RightCtrl, devExt->RightCtrlPressed))
-                continue;
-            if (!validateBool(cfg.RightAlt, devExt->RightAltPressed))
-                continue;
-            if (!validateBool(cfg.RightShift, devExt->RightShiftPressed))
-                continue;
-
-            if (data[i].MakeCode == cfg.originalKey.MakeCode &&
-                (cfg.originalKey.Flags & KEY_TYPES) == (data[i].Flags & KEY_TYPES)) {
-
-                RemappedKeyStruct remappedStruct = { 0 };
-                remappedStruct.origKey.MakeCode = data[i].MakeCode;
-                remappedStruct.origKey.Flags = data[i].Flags;
-
-                INT32 fnKeyIdx = IdxOfFnKey(devExt, cfg.originalKey);
-                if (cfg.remapVivaldiToFnKeys && fnKeyIdx != -1) {
-                    remappedStruct.remappedKey.MakeCode = fnKeys_set1[fnKeyIdx];
-                    remappedStruct.remappedKey.Flags = 0;
-                    if (addRemap(devExt, remappedStruct)) {
-                        data[i].Flags &= ~KEY_TYPES;
-                        data[i].MakeCode = fnKeys_set1[fnKeyIdx];
-                    }
-                }
-                else {
-                    remappedStruct.remappedKey.MakeCode = cfg.remappedKey.MakeCode;
-                    remappedStruct.remappedKey.Flags = (cfg.remappedKey.Flags & KEY_TYPES);
-                    if (addRemap(devExt, remappedStruct)) {
-                        data[i].Flags = (cfg.remappedKey.Flags & KEY_TYPES);
-                        data[i].MakeCode = cfg.remappedKey.MakeCode;
-                    }
-
-                    for (int k = 0; k < sizeof(cfg.additionalKeys) / sizeof(cfg.additionalKeys[0]); k++) {
-                        if ((cfg.additionalKeys[k].Flags & (KEY_TYPES | KEY_BREAK)) == 0 && cfg.additionalKeys[k].MakeCode == 0) {
-                            break;
-                        }
-
-                        KEYBOARD_INPUT_DATA addData = { 0 };
-                        addData.MakeCode = cfg.additionalKeys[k].MakeCode;
-                        addData.Flags = cfg.additionalKeys[k].Flags & (KEY_TYPES | KEY_BREAK);
-                        addKey(addData, dataBefore);
-
-                        KEYBOARD_INPUT_DATA removeData = { 0 };
-                        removeData.MakeCode = addData.MakeCode;
-                        removeData.Flags = cfg.additionalKeys[k].Flags & KEY_TYPES;
-                        if ((addData.Flags & KEY_BREAK) == 0) {
-                            removeData.Flags |= KEY_BREAK;
-                        }
-                        addKey(removeData, dataAfter);
-                    }
-                }
-
-                break;
-            }
-        }
-    }
 }
 
 VOID
@@ -1486,232 +1238,37 @@ Return Value:
 
     devExt = FilterGetData(hDevice);
 
-    PKEYBOARD_INPUT_DATA pData;
-    for (pData = InputDataStart; pData != InputDataEnd; pData++) { //First loop -> Refresh Modifier Keys and Change Legacy Keys to vivaldi bindings
-        if (pData->MakeCode == WILCO_ASSISTANT && (pData->Flags & KEY_TYPES) == KEY_E0) { //Wilco uses different Assistant Key
-            pData->MakeCode = K_ASSISTANT;
+    KB_OUTPUT output;
+    KIRQL oldIrql;
+
+    *InputDataConsumed = (ULONG)(InputDataEnd - InputDataStart);
+
+    //Windows can deliver several events at once
+    for (PKEYBOARD_INPUT_DATA input = InputDataStart; input < InputDataEnd; input++) {
+        //Must be released before calling into the HID helper or the class driver
+        KeAcquireSpinLock(&devExt->SettingsLock, &oldIrql);
+        if (devExt->poweredDown) {
+            KeReleaseSpinLock(&devExt->SettingsLock, oldIrql);
+            return;
         }
-        if (devExt->hasAssistantKey && devExt->remapCfgs != NULL && devExt->remapCfgs->FlipSearchAndAssistantOnPixelbook) {
-            if (pData->MakeCode == K_ASSISTANT && (pData->Flags & KEY_TYPES) == KEY_E0) {
-                pData->MakeCode = K_LWIN;
-            }
-            else if (pData->MakeCode == K_LWIN && (pData->Flags & KEY_TYPES) == KEY_E0) {
-                pData->MakeCode = K_ASSISTANT;
-            }
-        }
+        KbEngineProcess(&devExt->engine, input, &output);
+        KeReleaseSpinLock(&devExt->SettingsLock, oldIrql);
 
-        if ((pData->Flags & KEY_TYPES) == 0) {
-            switch (pData->MakeCode)
-            {
-            case K_LCTRL: //L CTRL
-                if ((pData->Flags & KEY_BREAK) == 0) {
-                    devExt->LeftCtrlPressed = TRUE;
-                }
-                else {
-                    devExt->LeftCtrlPressed = FALSE;
-                }
-                break;
-            case K_LALT: //L Alt
-                if ((pData->Flags & KEY_BREAK) == 0) {
-                    devExt->LeftAltPressed = TRUE;
-                }
-                else {
-                    devExt->LeftAltPressed = FALSE;
-                }
-                break;
-            case K_LSHFT: //L Shift
-                if ((pData->Flags & KEY_BREAK) == 0) {
-                    devExt->LeftShiftPressed = TRUE;
-                }
-                else {
-                    devExt->LeftShiftPressed = FALSE;
-                }
-                break;
-            default:
-                if (!devExt->isNonChromeEC) {
-                    for (int i = 0; i < sizeof(devExt->legacyTopRowKeys); i++) {
-                        if (pData->MakeCode == devExt->legacyTopRowKeys[i]) {
-                            pData->MakeCode = devExt->legacyVivaldi[i];
-                            pData->Flags |= KEY_E0; //All legacy vivaldi upgrades use E0 modifier
-                        }
-                    }
-                }
-
-                break;
-            }
-        }
-        if ((pData->Flags & KEY_TYPES) == KEY_E0) {
-            switch (pData->MakeCode)
-            {
-            case K_ASSISTANT: //Assistant Key
-                if ((pData->Flags & KEY_BREAK) == 0) {
-                    devExt->AssistantPressed = TRUE;
-                }
-                else {
-                    devExt->AssistantPressed = FALSE;
-                }
-                break;
-            case K_LWIN: //Search Key
-                if ((pData->Flags & KEY_BREAK) == 0) {
-                    devExt->SearchPressed = TRUE;
-                }
-                else {
-                    devExt->SearchPressed = FALSE;
-                }
-                break;
-            case K_RCTRL: //R CTRL
-                if ((pData->Flags & KEY_BREAK) == 0) {
-                    devExt->RightCtrlPressed = TRUE;
-                }
-                else {
-                    devExt->RightCtrlPressed = FALSE;
-                }
-                break;
-            case K_RALT: //R Alt
-                if ((pData->Flags & KEY_BREAK) == 0) {
-                    devExt->RightAltPressed = TRUE;
-                }
-                else {
-                    devExt->RightAltPressed = FALSE;
-                }
-                break;
-
-            }
-        }
-    }
-
-    {
-        //Now make the data HID-like for easier handling
-        ULONG i = 0;
-        for (i = 0; i < (InputDataEnd - InputDataStart); i++) {
-            KeyStruct key = { 0 };
-            key.MakeCode = InputDataStart[i].MakeCode;
-            key.Flags = InputDataStart[i].Flags;
-            updateKey(devExt, key);
-        }
-        *InputDataConsumed = i;
-    }
-
-    KEYBOARD_INPUT_DATA newReport[MAX_CURRENT_KEYS] = { 0 };
-    //Add new keys
-    for (int i = 0, j = 0; i < devExt->numKeysPressed; i++) { //Prepare new report for remapper to sort through
-        if (devExt->currentKeys[i].InternalFlags & INTFLAG_NEW) {
-            newReport[j].MakeCode = devExt->currentKeys[i].MakeCode;
-            newReport[j].Flags = devExt->currentKeys[i].Flags;
-            devExt->currentKeys[i].InternalFlags &= ~INTFLAG_NEW;
-            j++;
-        }
-    }
-
-    KEYBOARD_INPUT_DATA preReport[MAX_CURRENT_KEYS] = { 0 };
-    KEYBOARD_INPUT_DATA postReport[MAX_CURRENT_KEYS] = { 0 };
-
-    //Do whichever remap was chosen
-    RemapLoaded(devExt, newReport, preReport, postReport);
-
-    //Remove any empty keys
-    int newReportKeysPresent = 0;
-    for (int i = 0; i < MAX_CURRENT_KEYS; i++) {
-        if (newReport[i].Flags != 0 ||
-            newReport[i].MakeCode != 0) {
-            newReport[newReportKeysPresent] = newReport[i];
-            newReportKeysPresent++;
-        }
-    }
-
-    for (int i = newReportKeysPresent; i < MAX_CURRENT_KEYS; i++) {
-        RtlZeroMemory(&newReport[i], sizeof(newReport[i]));
-    }
-
-    //Now add all the removed keys
-    int reportSize = newReportKeysPresent;
-    for (int i = 0; i < devExt->numKeysPressed; i++) { //Prepare new report for remapper to sort through
-        if (devExt->currentKeys[i].InternalFlags & INTFLAG_REMOVED) {
-            newReport[reportSize].MakeCode = devExt->currentKeys[i].MakeCode;
-            newReport[reportSize].Flags = devExt->currentKeys[i].Flags | KEY_BREAK;
-            reportSize++;
-        }
-    }
-
-    //If empty report keys, add the last key (if present)
-    if (reportSize == 0 && (devExt->lastKeyPressed.MakeCode != 0 || devExt->lastKeyPressed.Flags != 0)) {
-        newReport[reportSize].MakeCode = devExt->lastKeyPressed.MakeCode;
-        newReport[reportSize].Flags = devExt->lastKeyPressed.Flags;
-
-        for (int i = 0; i < MAX_CURRENT_KEYS; i++) {
-            if (devExt->remappedKeys[i].origKey.MakeCode == devExt->lastKeyPressed.MakeCode &&
-                devExt->remappedKeys[i].origKey.Flags == (devExt->lastKeyPressed.Flags & KEY_TYPES)) {
-                newReport[reportSize].MakeCode = devExt->remappedKeys[i].remappedKey.MakeCode;
-                newReport[reportSize].Flags = devExt->remappedKeys[i].remappedKey.Flags | (newReport[reportSize].Flags & ~KEY_TYPES);
-                break;
-            }
+        if (!output.handled) {
+            continue;
         }
 
-        reportSize++;
-    }
-
-    //Now prepare the report
-    for (int i = 0; i < reportSize; i++) {
-        newReport[i].UnitId = InputDataStart[0].UnitId;
-
-        //Always override Vivaldi Play/Pause to Windows native equivalent
-        if (newReport[i].MakeCode == VIVALDI_PLAYPAUSE &&
-            (newReport[i].Flags & KEY_TYPES) == KEY_E0) {
-            newReport[i].MakeCode = 0x22; //Windows native Play / Pause Code
-        }
-    }
-
-    UINT8 HIDFlag = MapHIDKeys(newReport, &reportSize);
-    if (devExt->HidReportProcessCallback) {
-        CrosKBHIDRemapperMediaReport mediaReport = { 0 };
-        mediaReport.ReportID = REPORTID_MEDIA;
-        mediaReport.ControlCode = HIDFlag;
-        size_t bytesWritten;
-        (*devExt->HidReportProcessCallback)(devExt->HIDContext, &mediaReport, sizeof(mediaReport), &bytesWritten);
-    }
-
-    ULONG DataConsumed;
-
-    {
-        int preReportSize = 0;
-        for (int i = 0; i < MAX_CURRENT_KEYS; i++) {
-            if (preReport[i].Flags != 0 || preReport[i].MakeCode != 0) {
-                preReportSize++;
-            }
+        if (devExt->HidReportProcessCallback) {
+            CrosKBHIDRemapperMediaReport mediaReport = { 0 };
+            mediaReport.ReportID = REPORTID_MEDIA;
+            mediaReport.ControlCode = output.hidKeys;
+            size_t bytesWritten;
+            (*devExt->HidReportProcessCallback)(devExt->HIDContext, &mediaReport, sizeof(mediaReport), &bytesWritten);
         }
 
-        if (preReportSize > 0) {
-            (*(PSERVICE_CALLBACK_ROUTINE)(ULONG_PTR)devExt->UpperConnectData.ClassService)(
-                devExt->UpperConnectData.ClassDeviceObject,
-                preReport,
-                preReport + preReportSize,
-                &DataConsumed);
-        }
-    }
-
-    if (reportSize > 0) {
-        (*(PSERVICE_CALLBACK_ROUTINE)(ULONG_PTR)devExt->UpperConnectData.ClassService)(
-            devExt->UpperConnectData.ClassDeviceObject,
-            newReport,
-            newReport + reportSize,
-            &DataConsumed);
-    }
-
-    {
-        int postReportSize = 0;
-        for (int i = 0; i < MAX_CURRENT_KEYS; i++) {
-            if (postReport[i].Flags != 0 || postReport[i].MakeCode != 0) {
-                postReportSize++;
-            }
-        }
-
-        if (postReportSize > 0) {
-            (*(PSERVICE_CALLBACK_ROUTINE)(ULONG_PTR)devExt->UpperConnectData.ClassService)(
-                devExt->UpperConnectData.ClassDeviceObject,
-                postReport,
-                postReport + postReportSize,
-                &DataConsumed);
-        }
+        SendToClass(devExt, output.before, output.beforeCount);
+        SendToClass(devExt, output.report, output.reportCount);
+        SendToClass(devExt, output.after, output.afterCount);
     }
 }
 

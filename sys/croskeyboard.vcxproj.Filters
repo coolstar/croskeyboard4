@@ -22,6 +22,12 @@
     <ClCompile Include="croskeyboard.c">
       <Filter>Source Files</Filter>
     </ClCompile>
+    <ClCompile Include="acpilayout.c">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="kbengine.c">
+      <Filter>Source Files</Filter>
+    </ClCompile>
     <ClCompile Include="rawpdo.c">
       <Filter>Source Files</Filter>
     </ClCompile>
@@ -36,6 +42,9 @@
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="croskeyboard.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="kbengine.h">
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="public.h">
