@@ -42,5 +42,6 @@ To override this, add a DWORD to the "Device Parameters" registry key of the key
 
 - `KeyboardLayout`: 1, 2 or 3 from the table above
 - `VolumeKeysAlwaysVolume`: 1 to never turn the volume keys into F keys. Useful on convertibles where the side volume buttons act as F12 and F13
+- `TopRowActionsFirst`: 1 to swap the top row on keyboards with an Fn key: actions, and F keys with Fn
 
 The layout and remapping code is in sys/kbengine.c. sys/kbmatrix.c and sys/kbhid.c are only used on ARM and by the tester. croskeyboard3-arm and VivaldiKeyboardTester have copies of these files, so copy them there after changing them.

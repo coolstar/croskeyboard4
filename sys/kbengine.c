@@ -31,7 +31,8 @@ static const UINT8 legacyVivaldiPixelbook[KB_LEGACY_TOP_ROW] = {
 
 //
 // Windows equivalents for the actions on keyboards with an Fn key. These see
-// the keys after MapFnLayout, so an action code here means Fn is held.
+// the keys after MapFnLayout, so an action code here means Fn is held, or isn't
+// with topRowActionsFirst.
 // croskbsettings-fn.bin replaces all of them.
 //
 
@@ -242,6 +243,7 @@ static KeyStruct makeKey(USHORT makeCode, USHORT flags) {
 // - most always send the action code and report Fn as a key
 // - some handle Fn themselves, and send the action code or (with Fn) the F code
 static KeyStruct MapFnLayout(PKB_ENGINE devExt, KeyStruct key) {
+    BOOLEAN wantsAction = (devExt->FnPressed != devExt->topRowActionsFirst);
     INT32 idx;
 
     if (isVolumePassthrough(devExt, key.MakeCode, key.Flags)) {
@@ -250,14 +252,16 @@ static KeyStruct MapFnLayout(PKB_ENGINE devExt, KeyStruct key) {
 
     idx = IdxOfFnKey(devExt, key.MakeCode, key.Flags);
     if (idx != -1) {
-        if (!devExt->FnPressed) {
+        if (!wantsAction) {
             return makeKey(fnKeys_set1[idx], 0);
         }
     }
     else {
         idx = IdxOfFCode(key.MakeCode, key.Flags);
         if (idx != -1) {
-            BOOLEAN wantsAction = devExt->topRowSendsFnKeys ? devExt->FnPressed : TRUE;
+            if (!devExt->topRowSendsFnKeys) {
+                wantsAction = !devExt->topRowActionsFirst; //The EC only sends these with Fn
+            }
             if (!wantsAction || idx >= devExt->functionRowCount || devExt->functionRowKeys[idx].MakeCode == 0) {
                 return makeKey(fnKeys_set1[idx], 0);
             }

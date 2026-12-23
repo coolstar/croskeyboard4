@@ -214,10 +214,10 @@ BOOLEAN KbMatrixLoadKeymap(PKB_MATRIX matrix, PKB_ENGINE engine,
     if (physmapCount == 0 && engine->layout == KbLayoutFn) {
         KbEngineClearFunctionRow(engine); //The default top row would only be a guess
 
-        //Cells listed as both an F key and an action still tell where that action is
+        //Cells listed as both an F key and an action, on either layer, still tell where that action is
         for (UINT32 i = 0; i < keymapCount; i++) {
             INT32 idx = IdxOfFKeycode(MATRIX_KEY_CODE(keymap[i]));
-            KeySetting key = matrix->keymap[MATRIX_KEY_ROW(keymap[i])][MATRIX_KEY_COL(keymap[i])];
+            KeySetting key = matrix->keymap[MATRIX_KEY_ROW(keymap[i]) % KB_MATRIX_ROWS][MATRIX_KEY_COL(keymap[i])];
             if (idx != -1 && key.Flags == KEY_E0) {
                 row[idx] = key;
                 if (physmapCount <= (UINT32)idx) {
