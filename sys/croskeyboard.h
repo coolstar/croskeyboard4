@@ -38,6 +38,7 @@ Environment:
 #include <acpiioct.h>
 
 #include "public.h"
+#include "kbengine.h"
 
 #define KBFILTER_POOL_TAG (ULONG) 'tlfK'
 
@@ -59,12 +60,6 @@ Environment:
 
 #define REPORTID_MEDIA          0x08
 
-#define CROSKBHID_BRIGHTNESS_UP 0x01
-#define CROSKBHID_BRIGHTNESS_DN 0x02
-#define CROSKBHID_KBLT_UP       0x04
-#define CROSKBHID_KBLT_DN       0x08
-#define CROSKBHID_KBLT_TOGGLE   0x10
-
 #pragma pack(1)
 typedef struct _CROSKBHIDREMAPPER_MEDIA_REPORT
 {
@@ -78,11 +73,6 @@ typedef struct _CROSKBHIDREMAPPER_MEDIA_REPORT
 } CrosKBHIDRemapperMediaReport;
 
 #pragma pack()
-
-typedef struct KeySetting {
-    USHORT MakeCode;
-    USHORT Flags;
-} KeySetting, *PKeySetting;
 
 typedef enum {
     CSVivaldiRequestEndpointRegister,
@@ -141,66 +131,6 @@ typedef struct _CROSKBHID_INTERFACE_STANDARD {
     PRELOAD_SETTINGS       ReloadSettings;
 } CROSKBHID_INTERFACE_STANDARD, *PCROSKBHID_INTERFACE_STANDARD;
 
-#define INTFLAG_NEW 0x1
-#define INTFLAG_REMOVED 0x2
-
-#include <pshpack1.h>
-
-typedef struct RemapCfgKey {
-    USHORT MakeCode;
-    USHORT Flags;
-} RemapCfgKey, * PRemapCfgKey;
-
-typedef enum RemapCfgOverride {
-    RemapCfgOverrideAutoDetect,
-    RemapCfgOverrideEnable,
-    RemapCfgOverrideDisable
-} RemapCfgOverride, *PRemapCfgOverride;
-
-typedef enum RemapCfgKeyState {
-    RemapCfgKeyStateNoDetect,
-    RemapCfgKeyStateEnforce,
-    RemapCfgKeyStateEnforceNot
-} RemapCfgKeyState, *PRemapCfgKeyState;
-
-typedef struct RemapCfg {
-    RemapCfgKeyState LeftCtrl;
-    RemapCfgKeyState LeftAlt;
-    RemapCfgKeyState Search;
-    RemapCfgKeyState Assistant;
-    RemapCfgKeyState LeftShift;
-    RemapCfgKeyState RightCtrl;
-    RemapCfgKeyState RightAlt;
-    RemapCfgKeyState RightShift;
-    RemapCfgKey originalKey;
-    BOOLEAN remapVivaldiToFnKeys;
-    RemapCfgKey remappedKey;
-    RemapCfgKey additionalKeys[8];
-} RemapCfg, * PRemapCfg;
-
-typedef struct RemapCfgs {
-    UINT32 magic;
-    UINT32 remappings;
-    BOOLEAN FlipSearchAndAssistantOnPixelbook;
-    RemapCfgOverride HasAssistantKey;
-    RemapCfgOverride IsNonChromeEC;
-    RemapCfg cfg[1];
-} RemapCfgs, * PRemapCfgs;
-#include <poppack.h>
-
-typedef struct KeyStruct {
-    USHORT MakeCode;
-    USHORT Flags;
-    USHORT InternalFlags;
-} KeyStruct, * PKeyStruct;
-
-typedef struct RemappedKeyStruct {
-    struct KeyStruct origKey;
-    struct KeyStruct remappedKey;
-} RemappedKeyStruct, * PRemappedKeyStruct;
-
-#define MAX_CURRENT_KEYS 20
-
 typedef struct _DEVICE_EXTENSION
 {
     WDFDEVICE WdfDevice;
@@ -247,34 +177,31 @@ typedef struct _DEVICE_EXTENSION
     //
     KEYBOARD_ATTRIBUTES KeyboardAttributes;
 
-    BOOLEAN tabletMode;
-    BOOLEAN hasAssistantKey;
-    BOOLEAN isNonChromeEC;
+    //
+    // Protects engine, which other threads change while
+    // KbFilter_ServiceCallback is running
+    //
+    KSPIN_LOCK SettingsLock;
+    KB_ENGINE engine;
 
-    UINT8 legacyTopRowKeys[10];
-    UINT8 legacyVivaldi[10];
+    //
+    // Set from D0Exit to D0Entry. Keys are ignored then, as nothing would
+    // release them again. Protected by SettingsLock
+    //
+    BOOLEAN poweredDown;
 
-    UINT8 functionRowCount;
-    KeySetting functionRowKeys[16];
+    //
+    // The top row came from this device's own ACPI properties, so the one
+    // crosecvivaldi sends isn't needed
+    //
+    BOOLEAN functionRowFromAcpi;
 
-    PRemapCfgs remapCfgs;
-
-    BOOLEAN LeftCtrlPressed;
-    BOOLEAN LeftAltPressed;
-    BOOLEAN LeftShiftPressed;
-    BOOLEAN AssistantPressed;
-    BOOLEAN SearchPressed;
-
-    BOOLEAN RightCtrlPressed;
-    BOOLEAN RightAltPressed;
-    BOOLEAN RightShiftPressed;
-
-    KeyStruct currentKeys[MAX_CURRENT_KEYS];
-    KeyStruct lastKeyPressed;
-    int numKeysPressed;
-
-    RemappedKeyStruct remappedKeys[MAX_CURRENT_KEYS];
-    int numRemaps;
+    //
+    // Detected from SMBIOS by DetectBoard. Unlike the engine's settings,
+    // croskbsettings.bin doesn't change these
+    //
+    BOOLEAN isPixelbook;
+    BOOLEAN isWilco;
 
     PCALLBACK_OBJECT CSSettingsCallback;
     PVOID CSSettingsCallbackObj;
@@ -336,6 +263,8 @@ KbFilter_ServiceCallback(
 
 EVT_WDF_REQUEST_COMPLETION_ROUTINE
 KbFilterRequestCompletionRoutine;
+
+void DetectKeyboardLayout(PDEVICE_EXTENSION filterExt);
 
 
 //

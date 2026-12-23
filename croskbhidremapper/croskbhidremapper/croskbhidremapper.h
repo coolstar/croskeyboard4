@@ -188,6 +188,12 @@ typedef struct _CROSKBHIDREMAPPER_CONTEXT
 
 	BYTE DeviceMode;
 
+	//
+	// Set after sleep until Windows gets a media report. A brightness key held
+	// at power down may have been released since
+	//
+	LONG ReleaseReportPending;
+
 	CROSKBHID_INTERFACE_STANDARD CrosKBHidInterface;
 
 } CROSKBHIDREMAPPER_CONTEXT, *PCROSKBHIDREMAPPER_CONTEXT;

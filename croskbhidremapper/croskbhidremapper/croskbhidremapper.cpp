@@ -114,6 +114,31 @@ OnReleaseHardware(
 	return status;
 }
 
+//Tells Windows that no media key is pressed. Does nothing until there's a read request for it
+static void SendPendingReleaseReport(
+	_In_  PCROSKBHIDREMAPPER_CONTEXT pDevice
+	)
+{
+	if (InterlockedCompareExchange(&pDevice->ReleaseReportPending, 0, 0) == 0) {
+		return;
+	}
+
+	CrosKBHIDRemapperMediaReport report = { 0 };
+	size_t bytesWritten;
+	report.ReportID = REPORTID_MEDIA;
+	CrosKBHIDRemapperProcessVendorReport(pDevice, &report, sizeof(report), &bytesWritten);
+}
+
+NTSTATUS
+OnSelfManagedIoRestart(
+	_In_  WDFDEVICE               FxDevice
+	)
+{
+	//Read requests that were kept during sleep are available again. New ones are handled when they arrive
+	SendPendingReleaseReport(GetDeviceContext(FxDevice));
+	return STATUS_SUCCESS;
+}
+
 NTSTATUS
 OnD0Entry(
 	_In_  WDFDEVICE               FxDevice,
@@ -136,9 +161,11 @@ OnD0Entry(
 
 	--*/
 {
-	UNREFERENCED_PARAMETER(FxPreviousState);
-
 	PCROSKBHIDREMAPPER_CONTEXT pDevice = GetDeviceContext(FxDevice);
+
+	if (FxPreviousState != WdfPowerDeviceD3Final) {
+		InterlockedExchange(&pDevice->ReleaseReportPending, 1);
+	}
 
 	if (!pDevice->CrosKBHidInterface.RegisterCallback) {
 		return STATUS_NOINTERFACE;
@@ -229,6 +256,7 @@ CrosKBHIDRemapperEvtDeviceAdd(
 		pnpCallbacks.EvtDeviceReleaseHardware = OnReleaseHardware;
 		pnpCallbacks.EvtDeviceD0Entry = OnD0Entry;
 		pnpCallbacks.EvtDeviceD0Exit = OnD0Exit;
+		pnpCallbacks.EvtDeviceSelfManagedIoRestart = OnSelfManagedIoRestart;
 
 		WdfDeviceInitSetPnpPowerEventCallbacks(DeviceInit, &pnpCallbacks);
 	}
@@ -659,7 +687,6 @@ CrosKBHIDRemapperEvtInternalDeviceControl(
 		break;
 
 	case IOCTL_HID_READ_REPORT:
-	case IOCTL_HID_GET_INPUT_REPORT:
 		//
 		// Returns a report from the device into a class driver-supplied buffer.
 		// 
@@ -974,7 +1001,7 @@ CrosKBHIDRemapperGetString(
 	status = WdfRequestRetrieveOutputBuffer(Request,
 		lenID,
 		&pStringBuffer,
-		&lenID);
+		NULL); //The caller's buffer can be larger than the string
 
 	if (!NT_SUCCESS(status))
 	{
@@ -1041,6 +1068,11 @@ CrosKBHIDRemapperWriteReport(
 			case REPORTID_SETTINGS: {
 				CrosKBHIDRemapperSettingsReport *pReport = (CrosKBHIDRemapperSettingsReport *)transferPacket->reportBuffer;
 
+				if (transferPacket->reportBufferLen < sizeof(*pReport)) {
+					status = STATUS_BUFFER_TOO_SMALL;
+					break;
+				}
+
 				int reg = pReport->SettingsRegister;
 				int val = pReport->SettingsValue;
 				UNREFERENCED_PARAMETER(val);
@@ -1051,7 +1083,13 @@ CrosKBHIDRemapperWriteReport(
 					(*DevContext->CrosKBHidInterface.ReloadSettings)(
 						DevContext->CrosKBHidInterface.InterfaceHeader.Context
 					);
+
+					WdfRequestSetInformation(Request, transferPacket->reportBufferLen);
 				}
+				else {
+					status = STATUS_INVALID_PARAMETER;
+				}
+				break;
 			}
 			default:
 				CrosKBHIDRemapperPrint(DEBUG_LEVEL_ERROR, DBG_IOCTL,
@@ -1120,6 +1158,8 @@ CrosKBHIDRemapperProcessVendorReport(
 				status,
 				bytesReturned);
 
+			InterlockedExchange(&DevContext->ReleaseReportPending, 0);
+
 			CrosKBHIDRemapperPrint(DEBUG_LEVEL_INFO, DBG_IOCTL,
 				"CrosKBHIDRemapperProcessVendorReport %d bytes returned\n", bytesReturned);
 
@@ -1182,6 +1222,8 @@ CrosKBHIDRemapperReadReport(
 	else
 	{
 		*CompleteRequest = FALSE;
+
+		SendPendingReleaseReport(DevContext);
 	}
 
 	CrosKBHIDRemapperPrint(DEBUG_LEVEL_VERBOSE, DBG_IOCTL,
