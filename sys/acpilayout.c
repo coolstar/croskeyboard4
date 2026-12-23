@@ -159,6 +159,7 @@ Routine Description:
     KB_LAYOUT layout = KbLayoutAuto;
     ULONG layoutOverride = 0;
     BOOLEAN volumeOverride = FALSE;
+    BOOLEAN actionsFirst = FALSE;
 
     UINT32* keymap = ExAllocatePoolZero(NonPagedPoolNx, sizeof(UINT32) * MAX_KEYMAP_ENTRIES, KBFILTER_POOL_TAG);
 
@@ -197,8 +198,10 @@ Routine Description:
     if (NT_SUCCESS(WdfDeviceOpenRegistryKey(filterExt->WdfDevice, PLUGPLAY_REGKEY_DEVICE, KEY_READ, WDF_NO_OBJECT_ATTRIBUTES, &key))) {
         DECLARE_CONST_UNICODE_STRING(layoutName, L"KeyboardLayout");
         DECLARE_CONST_UNICODE_STRING(volumeName, L"VolumeKeysAlwaysVolume");
+        DECLARE_CONST_UNICODE_STRING(actionsName, L"TopRowActionsFirst");
         layoutOverride = QueryOverride(key, &layoutName);
         volumeOverride = QueryOverride(key, &volumeName) != 0;
+        actionsFirst = QueryOverride(key, &actionsName) != 0;
         WdfRegistryClose(key);
     }
     if (layoutOverride >= KbLayoutLegacy && layoutOverride <= KbLayoutFn) {
@@ -210,6 +213,7 @@ Routine Description:
     KeAcquireSpinLock(&filterExt->SettingsLock, &oldIrql);
     filterExt->engine.layout = layout;
     filterExt->engine.volumeKeysAlwaysVolume = volumeOverride;
+    filterExt->engine.topRowActionsFirst = actionsFirst;
     if (physmapCount == 0 && layout == KbLayoutFn) {
         KbEngineClearFunctionRow(&filterExt->engine); //The default top row would only be a guess
     }

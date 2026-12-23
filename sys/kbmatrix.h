@@ -33,6 +33,7 @@ typedef struct KB_MATRIX {
 //is outside of the matrix or there are none.
 //As in Linux, rows 8 - 15 are what the keys on rows 0 - 7 do with Fn. Only top row
 //actions are used from there, as kbengine has its own shortcuts for other keys.
+//Which layer has the F keys doesn't matter: only topRowActionsFirst swaps the top row.
 BOOLEAN KbMatrixLoadKeymap(PKB_MATRIX matrix, PKB_ENGINE engine,
     const UINT32* keymap, UINT32 keymapCount, const UINT32* physmap, UINT32 physmapCount);
 

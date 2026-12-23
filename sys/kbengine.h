@@ -183,7 +183,7 @@ typedef enum KB_LAYOUT {
     KbLayoutAuto,       //Not known. Treated like the two older layouts
     KbLayoutLegacy,     //Before Vivaldi: the EC sends F1 - F10
     KbLayoutVivaldi,    //The EC sends action codes. Left Ctrl + top row for actions
-    KbLayoutFn          //Fn key: the top row is F1 - F15 unless Fn is held
+    KbLayoutFn          //Fn key: the top row is F1 - F15 unless Fn is held, see topRowActionsFirst
 } KB_LAYOUT;
 
 #define KB_LEGACY_TOP_ROW 10
@@ -221,6 +221,7 @@ typedef struct KB_ENGINE {
     BOOLEAN isNonChromeEC;
     BOOLEAN volumeKeysAlwaysVolume; //Never turn the volume keys into F keys
     BOOLEAN topRowSendsFnKeys;      //KbLayoutFn only: F codes mean the key itself, not Fn + key
+    BOOLEAN topRowActionsFirst;     //KbLayoutFn only: the top row is actions unless Fn is held. Only set by the user
 
     UINT8 legacyVivaldi[KB_LEGACY_TOP_ROW];
 
